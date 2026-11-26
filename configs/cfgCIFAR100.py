@@ -4,21 +4,21 @@ GRID_SIZE = 5
 SPLINE_ORDER = 3
 
 BATCH_SIZE = 128
-EPOCHS = 1
+EPOCHS = 10
 LR = 1e-3
 
 IN_CHANNELS = 3
 IMAGE_SIZE = 32
 NUM_CLASSES = 100
 
-MODEL_SIZE = "tiny[2+1]"
+MODEL_SIZE = "custom"
 
 ARCHITECTURES = {
-    "custom[6+1]": {
-        "channels": [16, 16, 32, 32, 64, 64],
-        "pools": [1, 3],
-        "fc": [64, NUM_CLASSES],
-        "ka_widths": [64, NUM_CLASSES],
+    "custom": {
+        "channels": [32, 32, 32, 64, 64],
+        "pools": [0],
+        "fc": [512, NUM_CLASSES],
+        "ka_widths": [512, NUM_CLASSES],
     },
     "tiny[2+1]": {
         "channels": [16, 32],

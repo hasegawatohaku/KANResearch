@@ -2,6 +2,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from torch.utils.checkpoint import checkpoint
+
 from common.bspaline import make_knots, bspline_basis
 from common.quantize import quantization_params, quantization_grid, quantize_values, quantize_indices
 
@@ -338,3 +340,156 @@ class KANELEConv2dLayer(KANELEEdgeLayer):
             h,
             w
         )
+
+
+class ChunkedKANELEMixin:
+    """
+    KANELE layer whose lookup tables are built and summed in chunks of
+    `output_chunk` output channels.
+
+    In the original KANELEEdgeLayer the full table [O, P, K] is created at
+    once. For ResNet-34 (O = 512, P = 4608, K = 256) one such table takes
+    2.4 GB, so it does not fit into memory together with autograd buffers.
+
+    Only the integer table lookup is chunked (and recomputed in the backward
+    pass through checkpoint). Everything else is inherited unchanged from
+    KANELEEdgeLayer: quantization of the input, rounding and saturation of
+    the sum, the straight-through gradient, the SiLU-branch gradient
+    (_input_gradient, computed once per layer, not once per chunk) and the
+    pruning statistics.
+    """
+
+    output_chunk = 8
+
+    def _chunks(self):
+        for start in range(0, self.n_out, self.output_chunk):
+            yield start, min(start + self.output_chunk, self.n_out)
+
+    # --------------------------------------------------------
+    # Lookup tables of a chunk of outputs [start, end)
+    # --------------------------------------------------------
+
+    def table_values(self, start=0, end=None):
+        """Same as KANELEEdgeLayer.table_values, for outputs [start, end)."""
+
+        end = self.n_out if end is None else end
+
+        # [K, S] @ [S, O_c] -> [K, O_c]
+        spline = self.basis_points @ self.v[start:end].t()
+
+        table = (
+            spline.t().unsqueeze(1) / self.n_in
+            + self.u[start:end].unsqueeze(-1)
+            * self.silu_points.view(1, 1, -1)
+        )
+
+        return table * self.connection_mask[start:end].unsqueeze(-1)
+
+    def table_entries(self, start=0, end=None):
+        """Same as KANELEEdgeLayer.table_entries, for outputs [start, end)."""
+
+        unit = self.out_scale / (1 << self.frac_bits)
+
+        scaled = self.table_values(start, end) / unit
+        clipped = torch.clamp(scaled, self.entry_min, self.entry_max)
+
+        return torch.round(clipped).detach() + (clipped - clipped.detach())
+
+    def _lut_sum(self, index, start, end):
+        # [O_c, P, K] -> [P * K, O_c]
+        weight = self.table_entries(start, end).permute(1, 2, 0).reshape(
+            self.n_in * self.levels,
+            end - start
+        )
+
+        # Integer sum of P table entries per output (exact in float32).
+        return F.embedding_bag(index, weight, mode="sum")
+
+    # --------------------------------------------------------
+    # Forward pass
+    # --------------------------------------------------------
+
+    def quantized_forward(self, x):
+        """[N, P] layer inputs -> [N, O] quantized outputs."""
+
+        index = quantize_indices(x, self.bits, *self.in_range) + self.offsets
+
+        if self.pruning_stats is not None:
+            self._accumulate_pruning_stats(index)
+
+        parts = []
+
+        for start, end in self._chunks():
+            if torch.is_grad_enabled():
+                parts.append(
+                    checkpoint(
+                        self._lut_sum,
+                        index,
+                        start,
+                        end,
+                        use_reentrant=False,
+                        preserve_rng_state=False
+                    )
+                )
+            else:
+                parts.append(self._lut_sum(index, start, end))
+
+        sums = torch.cat(parts, dim=1)
+
+        # Rounding and saturation of the sum, as in the integer LUT model.
+        n = sums.detach()
+
+        if self.frac_bits > 0:
+            n = torch.floor(
+                (n + (1 << (self.frac_bits - 1))) / (1 << self.frac_bits)
+            )
+
+        n = torch.clamp(n, self.n_min, self.n_max)
+        y = n * self.out_scale
+
+        # Straight-through gradient (identical to KANELEEdgeLayer).
+        unit = self.out_scale / (1 << self.frac_bits)
+        pre = sums * unit + self._input_gradient(x)
+
+        clipped = torch.clamp(
+            pre,
+            self.n_min * self.out_scale,
+            self.n_max * self.out_scale
+        )
+
+        return y + (clipped - clipped.detach())
+
+    # --------------------------------------------------------
+    # Pruning scores
+    # --------------------------------------------------------
+
+    @torch.no_grad()
+    def connection_scores(self):
+        """Same as KANELEEdgeLayer.connection_scores, computed in chunks."""
+
+        stats = self.pruning_stats
+
+        counts = stats["counts"].view(self.n_in, self.levels)
+        rows = max(stats["rows"], 1)
+
+        scores = torch.zeros(
+            self.n_out,
+            self.n_in,
+            dtype=torch.float64,
+            device=self.v.device
+        )
+
+        for start, end in self._chunks():
+            table = self.table_values(start, end).double()
+
+            mean_sq = (
+                table * table * counts.unsqueeze(0)
+            ).sum(dim=-1) / rows
+
+            scores[start:end] = torch.sqrt(mean_sq + 1e-12)
+
+        return scores
+    
+class ChunkedKANELEConv2dLayer(ChunkedKANELEMixin, KANELEConv2dLayer):
+    """KANELEConv2dLayer with chunked lookup tables."""
+    pass

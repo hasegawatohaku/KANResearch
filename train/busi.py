@@ -8,8 +8,8 @@ from torch.utils.data import DataLoader, random_split
 
 from common.datasets import BUSISegmentationDataset
 
-from configs.cfgany import DEVICE, TIME, SEED
-from configs.cfgsegmentation import (DATASET_ROOT, 
+from configs.cfgANY import DEVICE, TIME, SEED
+from configs.cfgBUSI import (DATASET_ROOT, 
                                      IMAGE_SIZE, 
                                      BATCH_SIZE, 
                                      IN_CHANNELS, 
@@ -20,7 +20,7 @@ from configs.cfgsegmentation import (DATASET_ROOT,
                                      OUT_CHANNELS,  
                                      POOLS, 
                                      KA_WIDTHS)
-from configs.cfglut import (
+from configs.cfgKANELE import (
                      KANELE_LUT_NAME,
                      KANELE_BITS, 
                      KANELE_EXPORT_LUT, 
@@ -34,13 +34,13 @@ from configs.cfglut import (
                      KANELE_CALIBRATION_IMAGES,
                      KANELE_CHUNK_ELEMENTS)
 
-from train.testlut.lut_inf_model import build_kanele_lut_model, kanele_lut_widths, export_kanele_lut
+from train.eval.lut_inf_model import build_kanele_lut_model, kanele_lut_widths, export_kanele_lut
 
 from common.loss import BCEDiceLoss
 from common.utils import Logger, count_parameters, set_seed
 from common.pruning import count_kanele_connections, make_kanele_epoch_end
 
-from archs.segmentation import build_models
+from archs.ushaped import build_models
 
 sys.stdout = Logger(f"seg_{TIME}.log")
 

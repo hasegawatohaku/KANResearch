@@ -3,8 +3,8 @@
 A small research codebase that compares **Kolmogorov–Arnold Networks (KAN)**
 against classical **MLPs** and **CNNs** across three tasks:
 
-1. Tabular regression (California Housing) — KAN vs MLP.
-2. Image classification (CIFAR-100) — KAonv vs CNN.
+1. Tabular regression (California Housing) — KAN (dense) vs MLP (dense + silu).
+2. Image classification (CIFAR-100, ImageNet100) — KAonv vs nn.Conv2d;
 3. Binary segmentation (BUSI) — KAonv vs CNN in a U-Net-style setup,
    including a hardware-oriented **KANELÉ** variant [6, 7]:
    quantization-aware training, connection pruning and inference through
@@ -35,7 +35,7 @@ experiment scripts that only wire the pieces together.
 ├── res/                  # Log files produced by experiments (not tracked by git)
 │
 └── train/                # Experiment scripts: training and evaluation loops
-    └── testlut/          # Integer LUT inference and LUT export
+    └── eval/             # Integer LUT inference and LUT export
 ```
 
 ---
@@ -80,9 +80,10 @@ saves the integer lookup tables of the KANELÉ model to
 From the repository root, **run experiments as modules**:
 
 ```bash
-python -m train.regression_models
-python -m train.classifier_models
-python -m train.segmentation_models
+python -m train.californiahousing
+python -m train.cifar100
+python -m train.imagenet100
+python -m train.busi
 ```
 
 For VS Code debugging, use `"module": "train.<name>"` in `launch.json`
@@ -93,11 +94,11 @@ the full list of tunable parameters.
 
 ## What is compared
 
-| Experiment | Models | Task | Metric |
-|---|---|---|---|
-| `regression_models` | SaKAN (GFS / full grad), Original KAN, MLP | Regression | MSE, RMSE, Adj R² |
-| `classifier_models` | ALL U-KAN (GFS / full grad / CNN-conv), CNN | Classification | Accuracy |
-| `segmentation_models` | ALL U-KAN (GFS / full grad / CNN-conv / KANELÉ: QAT and LUT), CNN | Segmentation | IoU, F1 |
+| Task | Models | Metric |
+|---|---|---|
+| `regression` | SaKAN (GFS / full grad), Original KAN, MLP | MSE, RMSE, Adj R² |
+| `classifier` | ALL U-KAN (GFS / full grad / CNN-conv), CNN | Accuracy |
+| `segmentation` | ALL U-KAN (GFS / full grad / CNN-conv / KANELÉ: QAT and LUT), CNN | IoU, F1 |
 
 ---
 

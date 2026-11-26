@@ -10,12 +10,12 @@ from sklearn.datasets import fetch_california_housing
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler
 
-from configs.cfgany import DEVICE, TIME, SEED
-from configs.cfgregression import MODEL_SIZE, BATCH_SIZE, LR, EPOCHS, WIDTHS, GRID_SIZE, SPLINE_ORDER
+from configs.cfgANY import DEVICE, TIME, SEED
+from configs.cfgCH import MODEL_SIZE, BATCH_SIZE, LR, EPOCHS, WIDTHS, GRID_SIZE, SPLINE_ORDER
 
 from common.utils import Logger, count_parameters, set_seed
 
-from archs.regression import build_models
+from archs.dense import build_models
 
 sys.stdout = Logger(f"reg_{TIME}.log")
 

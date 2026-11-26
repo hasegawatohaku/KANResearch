@@ -12,7 +12,7 @@ what they mean, not which values to choose.
 
 ---
 
-## `configs/cfgany.py`
+## `configs/cfgANY.py`
 
 Settings shared by all experiments.
 
@@ -24,7 +24,7 @@ Settings shared by all experiments.
 
 ---
 
-## `configs/cfgregression.py`
+## `configs/cfgCH.py`
 
 Configures the California Housing regression experiment.
 
@@ -45,7 +45,7 @@ The width list always starts with `8` (input features) and ends with `1`
 
 ---
 
-## `configs/cfgclassification.py`
+## `configs/cfgCIFAR.py`
 
 Configures the CIFAR-100 classification experiment.
 
@@ -81,7 +81,7 @@ of the head is not counted:
 
 ---
 
-## `configs/cfgsegmentation.py`
+## `configs/cfgBUSI.py`
 
 Configures the BUSI binary-segmentation experiment.
 
@@ -166,3 +166,11 @@ Notes:
   float32 only while `P × max|entry| < 2**24`, where `max|entry|` is
   about `2**(KANELE_BITS − 1 + KANELE_TABLE_FRAC_BITS)` for a symmetric
   range. Otherwise the model raises `ValueError`.
+
+---
+
+## `configs/cfgIMAGENET100.py`
+
+### IN PROGRESS
+
+---

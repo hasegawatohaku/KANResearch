@@ -147,9 +147,7 @@ def make_kanele_epoch_end(
         if target_sparsity <= 0 or epoch < pruning_start_epoch:
             return
 
-        progress = (epoch - pruning_start_epoch + 1) / max(
-            epochs - pruning_start_epoch + 1, 1
-        )
+        progress = (epoch - pruning_start_epoch + 1) / max(epochs - pruning_start_epoch + 1, 1)
         sparsity = target_sparsity * min(progress, 1.0)
 
         removed = update_kanele_pruning(model, calibration_images, sparsity, batch_size)
@@ -162,3 +160,50 @@ def make_kanele_epoch_end(
             )
 
     return epoch_end
+
+def make_kanele_step_end(
+    model,
+    calibration,
+    train_dataset,
+    target_sparsity,
+    pruning_start_step,
+    steps,
+    batch_size,
+    updates
+):
+    """
+    Return a step-end hook that prunes the KANELÉ model by optimizer steps.
+
+    The hook is called after every optimizer step with the 1-based global
+    step number. Pruning is done `updates` times, evenly spread from step
+    `pruning_start_step` to the last step `steps`; the target sparsity grows
+    linearly and reaches `target_sparsity` at the last step. Connections are
+    scored on the first `calibration` images of `train_dataset`.
+    """
+
+    count = min(calibration, len(train_dataset))
+    calibration_images = torch.stack(
+        [train_dataset[i][0] for i in range(count)]
+    )
+
+    schedule = {}
+
+    if target_sparsity > 0 and pruning_start_step <= steps:
+        for k in range(updates):
+            step = pruning_start_step + int(round(k * (steps - pruning_start_step) / max(updates - 1, 1)))
+            schedule[step] = target_sparsity * (k + 1) / updates
+
+    def step_end(step):
+        if step not in schedule:
+            return
+
+        removed = update_kanele_pruning(model, calibration_images, schedule[step], batch_size)
+        active, total = count_kanele_connections(model)
+
+        print(f"  pruning at step {step}: target_sparsity={100.0 * schedule[step]:.1f}% "
+            f"active_connections={active}/{total} "
+            f"newly_pruned={removed}",
+            flush=True
+        )
+
+    return step_end

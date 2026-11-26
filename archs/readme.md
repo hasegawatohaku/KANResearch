@@ -7,7 +7,7 @@ corresponds to one task. Building blocks live in `models/`, layers in
 
 ---
 
-## `regression.py` — California Housing regression
+## `dense.py` — California Housing regression
 
 - **`MLP`** — plain feed-forward baseline.
   `Linear + SiLU` stack, last layer linear.
@@ -24,7 +24,7 @@ corresponds to one task. Building blocks live in `models/`, layers in
 
 ---
 
-## `classification.py` — CIFAR-100 classification
+## `conv.py` — CIFAR-100 classification
 
 All four models take the same arguments and return logits. The feature
 map of the extractor is flattened; the head has
@@ -46,7 +46,14 @@ map of the extractor is flattened; the head has
 
 ---
 
-## `segmentation.py` — BUSI binary segmentation
+
+## `residual.py` — ImageNet-100 classification
+
+### IN PROGRESS
+
+---
+
+## `ushaped.py` — BUSI binary segmentation
 
 All five models are U-Net-shaped: encoder → bottleneck → decoder → 1×1
 output.

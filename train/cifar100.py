@@ -7,12 +7,12 @@ import torch.nn as nn
 from torch.utils.data import DataLoader
 from torchvision import datasets, transforms
 
-from configs.cfgany import DEVICE, TIME, SEED
-from configs.cfgclassification import EPOCHS, LR, MODEL_SIZE, BATCH_SIZE, IN_CHANNELS, IMAGE_SIZE, NUM_CLASSES, MODEL_CFG, GRID_SIZE, SPLINE_ORDER
+from configs.cfgANY import DEVICE, TIME, SEED
+from configs.cfgCIFAR100 import EPOCHS, LR, MODEL_SIZE, BATCH_SIZE, IN_CHANNELS, IMAGE_SIZE, NUM_CLASSES, MODEL_CFG, GRID_SIZE, SPLINE_ORDER
 
 from common.utils import Logger, count_parameters
 
-from archs.classification import build_models
+from archs.conv import build_models
 
 sys.stdout = Logger(f"cls_{TIME}.log")
 
