@@ -16,8 +16,10 @@ import configs.cfgIMAGENET100 as cfg
 from configs.cfgANY import DEVICE, TIME
 
 from common.utils import Logger, set_seed, count_parameters
-from common.layers.kanele import KANELEConv2dLayer, KANELEKALayer
-from common.pruning import kanele_layers, make_kanele_epoch_end, make_kanele_step_end, count_kanele_connections
+from common.layers.sakan import SaKANLayer
+from common.layers.sakan_fast import SaKANFastConv2dLayer
+from common.layers.kan import KALayer
+from common.layers.kan_conv import KANConv2dLayer
 
 from archs.residual import build_models
 
@@ -28,17 +30,6 @@ from archs.residual import build_models
 DATA_ROOT = Path(cfg.DATA_ROOT)
 CHECKPOINT_DIR = Path(cfg.CHECKPOINT_DIR)
 RESULTS_FILE = Path(cfg.RESULTS_FILE)
-
-# KANELE receives raw pixels in [0, 1] (no mean/std normalization), so the range of
-# the first layer is (0, 1): with 8 bits the pixel k / 255 maps exactly to LUT address k.
-KANELE = {
-    "bits": cfg.KANELE_BITS,
-    "input_range": (0.0, 1.0),
-    "hidden_range": tuple(cfg.KANELE_HIDDEN_RANGE),
-    "output_range": tuple(cfg.KANELE_OUTPUT_RANGE),
-    "table_frac_bits": cfg.KANELE_TABLE_FRAC_BITS,
-    "output_chunk": cfg.KANELE_OUTPUT_CHUNK,
-}
 
 MODEL = {
     "stem_channels": cfg.RESNET_STEM_CHANNELS,
@@ -51,9 +42,27 @@ MODEL = {
     "blocks": cfg.RESNET_BLOCKS,
     "channels": cfg.RESNET_CHANNELS,
     "shortcut_kernel_size": cfg.RESNET_SHORTCUT_KERNEL_SIZE,
+    "use_norm": cfg.RESNET_USE_NORM,
     "zero_init_residual": cfg.RESNET_ZERO_INIT_RESIDUAL,
     "num_classes": cfg.NUM_CLASSES,
-    "kanele": KANELE,
+}
+
+# Independent architecture settings of KAN-ResNet (nothing is shared with MODEL).
+KAN_MODEL = {
+    "stem_channels": cfg.KAN_STEM_CHANNELS,
+    "stem_kernel_size": cfg.KAN_KERNEL_SIZE,
+    "stem_stride": cfg.KAN_STEM_STRIDE,
+    "stem_padding": cfg.KAN_STEM_PADDING,
+    "maxpool_kernel_size": cfg.KAN_MAXPOOL_KERNEL_SIZE,
+    "maxpool_stride": cfg.KAN_MAXPOOL_STRIDE,
+    "maxpool_padding": cfg.KAN_MAXPOOL_PADDING,
+    "blocks": cfg.KAN_BLOCKS,
+    "channels": cfg.KAN_CHANNELS,
+    "shortcut_kernel_size": cfg.KAN_SHORTCUT_KERNEL_SIZE,
+    "use_norm": cfg.KAN_USE_NORM,
+    "spline_groups": cfg.SPLINE_GROUPS,
+    "zero_init_residual": cfg.KAN_ZERO_INIT_RESIDUAL,
+    "num_classes": cfg.NUM_CLASSES,
 }
 
 # ============================================================
@@ -62,6 +71,7 @@ MODEL = {
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 RAM_CACHE_MAX_BYTES = cfg.RAM_CACHE_GB * 1024 ** 3
+RAM_CACHE_USED = [0]  # one budget for ALL datasets (train + val share it)
 
 
 class ImageNet100Dataset(Dataset):
@@ -84,7 +94,6 @@ class ImageNet100Dataset(Dataset):
             raise RuntimeError("No images found. Check DATA_ROOT, TRAIN_DIRS and VAL_DIR.")
 
         self.ram_images = [None] * len(self.samples) if cache else None
-        self.ram_cache_bytes = 0
 
     def __len__(self):
         return len(self.samples)
@@ -100,9 +109,9 @@ class ImageNet100Dataset(Dataset):
             if self.ram_images is not None:
                 size = image.width * image.height * 3
 
-                if self.ram_cache_bytes + size <= RAM_CACHE_MAX_BYTES:
+                if RAM_CACHE_USED[0] + size <= RAM_CACHE_MAX_BYTES:
                     self.ram_images[index] = image
-                    self.ram_cache_bytes += size
+                    RAM_CACHE_USED[0] += size
 
         return self.transform(image), label
 
@@ -138,7 +147,7 @@ def build_datasets():
 
     class_to_idx = {name: i for i, name in enumerate(classes)}
 
-    # Both transforms return raw images in [0, 1]; normalization is done per model (see preprocess).
+    # Both transforms return raw images in [0, 1]; normalization is done on the GPU (see preprocess).
     train_transform = transforms.Compose([
         transforms.RandomResizedCrop(cfg.IMAGE_SIZE),
         transforms.RandomHorizontalFlip(),
@@ -156,20 +165,13 @@ def build_datasets():
     train_dataset = ImageNet100Dataset(train_directories, class_to_idx, train_transform, cache)
     val_dataset = ImageNet100Dataset(val_directories, class_to_idx, val_transform, cache)
 
-    # Calibration images for pruning: evenly spread over all classes, without random
-    # augmentation (so calibration does not consume the global RNG).
-    calibration_source = copy.copy(train_dataset)
-    calibration_source.transform = val_transform
-    calibration_source.ram_images = None
-    calibration_dataset = EvenSubset(calibration_source, cfg.KANELE_CALIBRATION_IMAGES)
-
     if cfg.TRAIN_IMAGES_LIMIT:
         train_dataset = EvenSubset(train_dataset, cfg.TRAIN_IMAGES_LIMIT)
 
     if cfg.VAL_IMAGES_LIMIT:
         val_dataset = EvenSubset(val_dataset, cfg.VAL_IMAGES_LIMIT)
 
-    return train_dataset, val_dataset, calibration_dataset, class_to_idx
+    return train_dataset, val_dataset, class_to_idx
 
 # ============================================================
 # TRAIN / TEST
@@ -179,28 +181,29 @@ MEAN = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1).to(DEVICE)
 STD = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1).to(DEVICE)
 
 
-def preprocess(x, is_kanele):
-    # ResNet gets ImageNet-normalized images, KANELE models get raw pixels in [0, 1].
-    if not is_kanele:
-        return (x - MEAN) / STD
-
-    return x
+def preprocess(x):
+    return (x - MEAN) / STD
 
 
-def make_lr_function(total_steps, warmup_steps):
-    """Linear warmup, then cosine decay; evaluated at every batch."""
+def make_lr_function(total_steps, warmup_steps, max_lr):
+    """Linear warmup, then cosine decay to max_lr * LR_FINAL_RATIO or a constant lr (cfg.LR_SCHEDULE); evaluated at every batch."""
+
+    final_lr = max_lr * cfg.LR_FINAL_RATIO
 
     def lr_at(step):
         if step < warmup_steps:
-            return cfg.LR * (step + 1) / warmup_steps
+            return max_lr * (step + 1) / warmup_steps
+
+        if cfg.LR_SCHEDULE == "constant":
+            return max_lr
 
         progress = (step - warmup_steps) / max(total_steps - warmup_steps, 1)
-        return 0.5 * cfg.LR * (1.0 + math.cos(math.pi * progress))
+        return final_lr + 0.5 * (max_lr - final_lr) * (1.0 + math.cos(math.pi * progress))
 
     return lr_at
 
 
-def build_optimizer(model):
+def build_optimizer(model, lr):
     """AdamW. No weight decay for BatchNorm, biases and spline coefficients `v`."""
 
     decay = []
@@ -215,10 +218,10 @@ def build_optimizer(model):
     return torch.optim.AdamW([
         {"params": decay, "weight_decay": cfg.WEIGHT_DECAY},
         {"params": no_decay, "weight_decay": 0.0},
-    ], lr=cfg.LR)
+    ], lr=lr)
 
 
-def train_one_epoch(model, loader, optimizer, criterion, lr_at, epoch, is_kanele, step_end=None):
+def train_one_epoch(model, loader, optimizer, criterion, lr_at, epoch):
     model.train()
 
     epoch_start = time.time()
@@ -233,7 +236,7 @@ def train_one_epoch(model, loader, optimizer, criterion, lr_at, epoch, is_kanele
         for group in optimizer.param_groups:
             group["lr"] = lr
 
-        xb = preprocess(xb.to(DEVICE, non_blocking=True), is_kanele)
+        xb = preprocess(xb.to(DEVICE, non_blocking=True))
         yb = yb.to(DEVICE, non_blocking=True)
 
         optimizer.zero_grad(set_to_none=True)
@@ -249,10 +252,6 @@ def train_one_epoch(model, loader, optimizer, criterion, lr_at, epoch, is_kanele
         )
 
         optimizer.step()
-
-        # Step-based pruning hook (1-based global step number).
-        if step_end is not None:
-            step_end((epoch - 1) * len(loader) + batch + 1)
 
         total_loss += loss.item() * len(xb)
         total_correct += (logits.argmax(dim=1) == yb).sum().item()
@@ -272,7 +271,7 @@ def train_one_epoch(model, loader, optimizer, criterion, lr_at, epoch, is_kanele
 
 
 @torch.no_grad()
-def evaluate(model, loader, criterion, is_kanele):
+def evaluate(model, loader, criterion):
     model.eval()
 
     total_loss = 0.0
@@ -280,7 +279,7 @@ def evaluate(model, loader, criterion, is_kanele):
     total_samples = 0
 
     for xb, yb in loader:
-        xb = preprocess(xb.to(DEVICE, non_blocking=True), is_kanele)
+        xb = preprocess(xb.to(DEVICE, non_blocking=True))
         yb = yb.to(DEVICE, non_blocking=True)
 
         logits = model(xb)
@@ -293,20 +292,18 @@ def evaluate(model, loader, criterion, is_kanele):
     return total_loss / total_samples, 100.0 * total_correct / total_samples
 
 
-# Trains the model for EPOCHS epochs. KANELE pruning is done by one of two hooks (or none):
-# `step_end` is called after every optimizer step, `epoch_end` is called with the 1-based
-# epoch number, as in train/segmentation_models.py, after training and before validation.
+# Trains the model for EPOCHS epochs.
 # Returns the metrics of the last epoch, the best accuracy, elapsed time and the history.
-def train_model(model, name, is_kanele, epoch_end, step_end, train_loader, val_loader, class_to_idx):
+def train_model(model, name, train_loader, val_loader, class_to_idx, lr):
     model = model.to(DEVICE)
 
     file_name = "".join(c if c.isalnum() else "_" for c in name)
 
     criterion = nn.CrossEntropyLoss(label_smoothing=cfg.LABEL_SMOOTHING)
-    optimizer = build_optimizer(model)
+    optimizer = build_optimizer(model, lr)
 
     steps = len(train_loader)
-    lr_at = make_lr_function(cfg.EPOCHS * steps, int(cfg.WARMUP_EPOCHS * steps))
+    lr_at = make_lr_function(cfg.EPOCHS * steps, int(cfg.WARMUP_EPOCHS * steps), lr)
 
     best_accuracy = 0.0
     history = []
@@ -318,14 +315,10 @@ def train_model(model, name, is_kanele, epoch_end, step_end, train_loader, val_l
         print(f"\n--- {name}: epoch {epoch}/{cfg.EPOCHS} ---", flush=True)
 
         train_loss, train_accuracy = train_one_epoch(
-            model, train_loader, optimizer, criterion, lr_at, epoch, is_kanele, step_end
+            model, train_loader, optimizer, criterion, lr_at, epoch
         )
 
-        # Pruning before validation: validation uses the updated masks.
-        if epoch_end is not None:
-            epoch_end(epoch)
-
-        val_loss, val_accuracy = evaluate(model, val_loader, criterion, is_kanele)
+        val_loss, val_accuracy = evaluate(model, val_loader, criterion)
 
         history.append({
             "epoch": epoch,
@@ -343,10 +336,6 @@ def train_model(model, name, is_kanele, epoch_end, step_end, train_loader, val_l
             f"time={(time.time() - epoch_start) / 60:.2f} min",
             flush=True
         )
-
-        if is_kanele:
-            active, total = count_kanele_connections(model)
-            print(f"  KANELE connections: {active:,}/{total:,} active", flush=True)
 
         checkpoint = {
             "model": model.state_dict(),
@@ -375,12 +364,11 @@ def train_model(model, name, is_kanele, epoch_end, step_end, train_loader, val_l
 @torch.no_grad()
 def estimate_operations(model):
     """
-    conv_equivalent_gflops: operations as if the layers were ordinary
-    convolutions / linear layers. kanele_lookups: table lookups per image.
-    These are different quantities and must not be added together.
+    GFLOPs as if the layers were ordinary convolutions / linear layers (multiply-adds x 2).
+    The spline branch (B-spline basis evaluation) is NOT counted: it is not a matrix product.
     """
 
-    counters = {"flops": 0, "lookups": 0}
+    counter = {"flops": 0}
     handles = []
 
     def conv_hook(module, inputs, output):
@@ -389,26 +377,26 @@ def estimate_operations(model):
         if isinstance(module, nn.Conv2d):
             patch = module.in_channels * module.kernel_size[0] * module.kernel_size[1]
         else:
-            patch = module.n_in
-            counters["lookups"] += batch * height * width * out_channels * patch
+            patch = module.in_channels * module.kernel_size ** 2
 
-        counters["flops"] += 2 * batch * height * width * out_channels * patch
+        counter["flops"] += 2 * batch * height * width * out_channels * patch
+
+    def kan_conv_hook(module, inputs, output):
+        # every edge = silu + n_spline basis functions -> (n_spline + 1) times more multiply-adds than a conv
+        batch, out_channels, height, width = output.shape
+        patch = module.in_channels * (module.n_spline + 1) * module.kernel_size ** 2
+        counter["flops"] += 2 * batch * height * width * out_channels * patch
 
     def linear_hook(module, inputs, output):
-        batch = output.shape[0]
-
-        if isinstance(module, nn.Linear):
-            n_in, n_out = module.in_features, module.out_features
-        else:
-            n_in, n_out = module.n_in, module.n_out
-            counters["lookups"] += batch * n_in * n_out
-
-        counters["flops"] += 2 * batch * n_in * n_out
+        n_in = module.in_features if isinstance(module, nn.Linear) else module.n_in
+        counter["flops"] += 2 * output.shape[0] * n_in * output.shape[1]
 
     for module in model.modules():
-        if isinstance(module, (nn.Conv2d, KANELEConv2dLayer)):
+        if isinstance(module, KANConv2dLayer):
+            handles.append(module.register_forward_hook(kan_conv_hook))
+        elif isinstance(module, (nn.Conv2d, SaKANFastConv2dLayer)):
             handles.append(module.register_forward_hook(conv_hook))
-        elif isinstance(module, (nn.Linear, KANELEKALayer)):
+        elif isinstance(module, (nn.Linear, SaKANLayer, KALayer)):
             handles.append(module.register_forward_hook(linear_hook))
 
     was_training = model.training
@@ -421,7 +409,7 @@ def estimate_operations(model):
             handle.remove()
         model.train(was_training)
 
-    return counters["flops"] / 1e9, counters["lookups"]
+    return counter["flops"] / 1e9
 
 # ============================================================
 # RESULTS
@@ -434,9 +422,8 @@ def save_results(results):
         json.dump(results, file, indent=4, ensure_ascii=False)
 
     fields = [
-        "name", "parameters", "test_loss", "accuracy", "time_seconds",
-        "best_val_accuracy", "conv_equivalent_gflops", "kanele_lookups_per_image",
-        "active_connections", "total_connections",
+        "name", "lr", "parameters", "test_loss", "accuracy", "time_seconds",
+        "best_val_accuracy", "conv_equivalent_gflops",
     ]
 
     with RESULTS_FILE.with_suffix(".csv").open("w", newline="", encoding="utf-8-sig") as file:
@@ -451,7 +438,7 @@ def save_results(results):
 # ============================================================
 
 def main():
-    sys.stdout = Logger(f"resnet34_{TIME}.log")
+    sys.stdout = Logger(f"kan_resnet_{TIME}.log")
 
     CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -460,22 +447,13 @@ def main():
         print("GPU:", torch.cuda.get_device_name(0))
     print("Data root:", DATA_ROOT.resolve())
     print(
-        f"Batch size: {cfg.BATCH_SIZE}, epochs: {cfg.EPOCHS}, AdamW lr={cfg.LR}, "
+        f"Batch size: {cfg.BATCH_SIZE}, epochs: {cfg.EPOCHS}, AdamW lr: ResNet={cfg.RESNET_LR or cfg.LR}, "
+        f"KAN={cfg.KAN_LR or cfg.LR}, "
         f"warmup={cfg.WARMUP_EPOCHS} ep., grad clip={cfg.GRAD_CLIP_NORM}"
     )
-    print(
-        f"KANELE: bits={KANELE['bits']}, hidden range={KANELE['hidden_range']}, "
-        f"output range={KANELE['output_range']}, table frac bits={KANELE['table_frac_bits']}, "
-        f"target sparsity={100.0 * cfg.KANELE_TARGET_SPARSITY:.1f}%, "
-        f"pruning mode={cfg.KANELE_PRUNING_MODE}"
-    )
-
-    if cfg.KANELE_PRUNING_MODE not in ("epoch", "step"):
-        raise ValueError(f"KANELE_PRUNING_MODE must be 'epoch' or 'step', got {cfg.KANELE_PRUNING_MODE!r}")
-
     set_seed(cfg.SEED)
 
-    train_dataset, val_dataset, calibration_dataset, class_to_idx = build_datasets()
+    train_dataset, val_dataset, class_to_idx = build_datasets()
 
     print("Train samples:", len(train_dataset))
     print("Val samples  :", len(val_dataset))
@@ -491,15 +469,25 @@ def main():
     train_loader = DataLoader(train_dataset, shuffle=True, **loader_options)
     val_loader = DataLoader(val_dataset, shuffle=False, **loader_options)
 
-    model_specs = build_models(cfg.SEED, cfg.IN_CHANNELS, MODEL, cfg.GRID_SIZE, cfg.SPLINE_ORDER)
+    model_specs = build_models(
+        cfg.SEED, cfg.IN_CHANNELS, MODEL, KAN_MODEL, cfg.GRID_SIZE, cfg.SPLINE_ORDER,
+        mode=cfg.COMPARISON, use_checkpoint=cfg.KAN_CHECKPOINT
+    )
 
     results = []
 
+    runs = []
+
     for name, builder in model_specs:
+        lr_setting = cfg.RESNET_LR if name.startswith("ResNet") else cfg.KAN_LR
+        lr_setting = cfg.LR if lr_setting is None else lr_setting
+
+        for lr in (lr_setting if isinstance(lr_setting, (list, tuple)) else [lr_setting]):
+            runs.append((f"{name}, lr={lr:g}", builder, lr))
+
+    for name, builder, lr in runs:
         # Construct only the current model to keep memory usage low.
         model = builder().to(DEVICE)
-
-        is_kanele = len(kanele_layers(model)) > 0
 
         print()
         print("=" * 70)
@@ -509,46 +497,12 @@ def main():
         params = count_parameters(model)
         print("Total parameters:", params)
 
-        gflops, lookups = estimate_operations(model)
+        gflops = estimate_operations(model)
         print(f"Conv-equivalent complexity: {gflops:.4f} GFLOPs")
 
-        if is_kanele:
-            print(f"KANELE table lookups per image: {lookups:,}")
-
-        # Only KANELE models are pruned: after epochs or after optimizer steps (see cfg).
-        epoch_end = None
-        step_end = None
-
-        if is_kanele and cfg.KANELE_PRUNING_MODE == "epoch":
-            epoch_end = make_kanele_epoch_end(
-                model,
-                cfg.KANELE_CALIBRATION_IMAGES,
-                calibration_dataset,
-                cfg.KANELE_TARGET_SPARSITY,
-                cfg.KANELE_PRUNING_START_EPOCH,
-                cfg.EPOCHS,
-                cfg.BATCH_SIZE
-            )
-            print(f"Pruning: by epochs, from epoch {cfg.KANELE_PRUNING_START_EPOCH}")
-
-        elif is_kanele:
-            step_end = make_kanele_step_end(
-                model,
-                cfg.KANELE_CALIBRATION_IMAGES,
-                calibration_dataset,
-                cfg.KANELE_TARGET_SPARSITY,
-                cfg.KANELE_PRUNING_START_STEP,
-                cfg.EPOCHS * len(train_loader),
-                cfg.BATCH_SIZE,
-                cfg.KANELE_PRUNING_UPDATES
-            )
-            print(f"Pruning: by steps, from step {cfg.KANELE_PRUNING_START_STEP} of {cfg.EPOCHS * len(train_loader)}")
-
         test_loss, test_accuracy, best_accuracy, elapsed, history = train_model(
-            model, name, is_kanele, epoch_end, step_end, train_loader, val_loader, class_to_idx
+            model, name, train_loader, val_loader, class_to_idx, lr
         )
-
-        active, total = count_kanele_connections(model) if is_kanele else (None, None)
 
         print()
         print("Results:")
@@ -558,15 +512,13 @@ def main():
 
         results.append({
             "name": name,
+            "lr": lr,
             "parameters": params,
             "test_loss": test_loss,
             "accuracy": test_accuracy,
             "time_seconds": elapsed,
             "best_val_accuracy": best_accuracy,
             "conv_equivalent_gflops": gflops,
-            "kanele_lookups_per_image": lookups,
-            "active_connections": active,
-            "total_connections": total,
             "history": history,
         })
 
@@ -582,12 +534,12 @@ def main():
 
     print()
     print()
-    print("=" * 100)
+    print("=" * 144)
     print("FINAL RESULTS")
-    print("=" * 100)
+    print("=" * 144)
 
     print(
-        f"{'Model':36s}"
+        f"{'Model':80s}"
         f"{'Params':>12s}"
         f"{'GFLOPs':>10s}"
         f"{'Test Loss':>12s}"
@@ -595,11 +547,11 @@ def main():
         f"{'Best':>9s}"
         f"{'Time':>10s}"
     )
-    print("-" * 100)
+    print("-" * 144)
 
     for r in results:
         print(
-            f"{r['name']:36s}"
+            f"{r['name']:80s}"
             f"{r['parameters']:12d}"
             f"{r['conv_equivalent_gflops']:10.3f}"
             f"{r['test_loss']:12.6f}"
